@@ -13,6 +13,8 @@
 //   only_aspect=16:9   ; keep only modes with this exact aspect ratio
 //   refresh=60         ; list each resolution once, at the rate closest to this
 //   log=1              ; write the returned mode lists to d3d9_sortmodes.log
+//   [compat]
+//   empty_search_fix=1 ; default 1, see "UTF-8 code page fix" below
 //
 // The refresh and only_aspect options exist because both games store the
 // detected mode list in a small fixed memory pool (100 KB in DiRT, 16 KB in
@@ -20,10 +22,22 @@
 // after it are silently lost, which crashes the game. Set refresh to the rate
 // saved in the game's settings, or the game falls back to a lower resolution.
 //
+// UTF-8 code page fix: Windows can use UTF-8 as the system code page ("Beta: Use
+// Unicode UTF-8 for worldwide language support", code page 65001). GRID then
+// quits during start-up and crashes while shutting down (fault offset
+// 0x00801796 in grid.exe). GRID compares every window title, window class and
+// process name against a list of names with shlwapi's StrStrIA, and one name
+// in that list is an empty string. Under code page 65001, StrStrIA reports an
+// empty needle as found in any text that contains a non-ASCII character (for
+// example the window title "Intel(R) Graphics Software" written with the (R)
+// sign), while code pages such as 1252 and 932 return NULL. The DLL wraps the
+// game's StrStrIA import so that an empty needle returns NULL there too.
+//
 // Build (32-bit MinGW-w64):
 //   g++ -O2 -shared -static -s -o d3d9.dll d3d9_sortmodes.cpp d3d9.def -luuid
 
 #include <windows.h>
+#include <shlwapi.h>
 #include <initguid.h>  // makes <d3d9.h> define IID_IDirect3D9 here
 #include <d3d9.h>
 #include <algorithm>
@@ -40,6 +54,7 @@ struct Settings {
     UINT aspectW = 0, aspectH = 0;  // 0 = no filter
     UINT refresh = 0;               // 0 = keep every refresh rate
     bool log = false;
+    bool emptySearchFix = true;
     wchar_t logPath[MAX_PATH] = L"";
 };
 static Settings g_cfg;
@@ -59,6 +74,7 @@ static void LoadSettings() {
     if (swscanf(aspect, L"%u:%u", &w, &h) == 2 && w && h) { g_cfg.aspectW = w; g_cfg.aspectH = h; }
     g_cfg.refresh = GetPrivateProfileIntW(L"modes", L"refresh", 0, ini);
     g_cfg.log = GetPrivateProfileIntW(L"modes", L"log", 0, ini) != 0;
+    g_cfg.emptySearchFix = GetPrivateProfileIntW(L"compat", L"empty_search_fix", 1, ini) != 0;
 }
 
 static void Log(const char* fmt, ...) {
@@ -70,6 +86,45 @@ static void Log(const char* fmt, ...) {
     vfprintf(f, fmt, ap);
     va_end(ap);
     fclose(f);
+}
+
+// Replaces every import of `target` in the game's exe with `hook`.
+static int PatchExeImports(FARPROC target, void* hook) {
+    BYTE* base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!target || !dir.VirtualAddress) return 0;
+    int patched = 0;
+    for (auto imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; ++imp) {
+        for (auto t = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk); t->u1.Function; ++t) {
+            if (reinterpret_cast<FARPROC>(t->u1.Function) != target) continue;
+            DWORD old;
+            if (!VirtualProtect(&t->u1.Function, sizeof(t->u1.Function), PAGE_READWRITE, &old)) continue;
+            t->u1.Function = reinterpret_cast<ULONG_PTR>(hook);
+            VirtualProtect(&t->u1.Function, sizeof(t->u1.Function), old, &old);
+            ++patched;
+        }
+    }
+    return patched;
+}
+
+typedef PSTR(WINAPI* StrStrIA_t)(PCSTR, PCSTR);
+static StrStrIA_t g_realStrStrIA = nullptr;
+
+// An empty needle is never found, as with StrStrIA under code pages such as 1252.
+static PSTR WINAPI Fixed_StrStrIA(PCSTR text, PCSTR needle) {
+    if (needle && !*needle) return nullptr;
+    return g_realStrStrIA(text, needle);
+}
+
+static void InstallEmptySearchFix() {
+    if (!g_cfg.emptySearchFix) return;
+    HMODULE shlwapi = GetModuleHandleW(L"shlwapi.dll");  // loaded only if the game imports it
+    if (!shlwapi) return;
+    g_realStrStrIA = reinterpret_cast<StrStrIA_t>(GetProcAddress(shlwapi, "StrStrIA"));
+    int n = PatchExeImports(reinterpret_cast<FARPROC>(g_realStrStrIA), reinterpret_cast<void*>(Fixed_StrStrIA));
+    Log("empty_search_fix: wrapped %d StrStrIA import(s), code page %u\n", n, GetACP());
 }
 
 static bool LoadReal() {
@@ -242,6 +297,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&g_lock);
         LoadSettings();
+        InstallEmptySearchFix();
     }
     return TRUE;
 }

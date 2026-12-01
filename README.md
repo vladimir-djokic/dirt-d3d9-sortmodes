@@ -24,10 +24,11 @@ Both are tested with the Steam versions on a Ryzen 7 5700X (8 cores, 16 threads)
 | This DLL | Yes | Yes |
 | `d3d9_sortmodes.ini` | `refresh=` your in-game refresh rate | `only_aspect=16:9` and `refresh=` your in-game refresh rate |
 | Edit to the game's files | [CPU core-count fix](#dirt-cpu-core-count-fix), for crashes when a race loads | [Resolution cap fix](#grid-resolution-cap-fix), for resolutions stuck at 1280 wide |
+| Windows set to the UTF-8 code page | Not tested | Fixed by this DLL, on by default. See [GRID: UTF-8 code page crash](#grid-utf-8-code-page-crash) |
 
 ## Files
 
-- `d3d9_sortmodes.cpp` — the proxy, about 200 lines.
+- `d3d9_sortmodes.cpp` — the proxy, about 300 lines.
 - `d3d9.def` — the exported functions.
 - `d3d9_sortmodes.ini` — default settings for DiRT.
 - `d3d9_sortmodes.grid.ini` — default settings for GRID. Install it as `d3d9_sortmodes.ini`.
@@ -55,12 +56,16 @@ Then check the settings file. These are the available options:
 only_aspect=16:9   ; keep only modes with this exact aspect ratio
 refresh=60         ; list each resolution once, at the rate closest to this
 log=1              ; write the mode list to d3d9_sortmodes.log
+
+[compat]
+empty_search_fix=1 ; default 1, fixes GRID's crash under the UTF-8 code page
 ```
 
 - **`refresh`** keeps the mode list short. Both games store detected modes in a small, fixed memory pool: 100 KB in DiRT and 16 KB in GRID. A display reporting hundreds of modes overflows it, the settings stored after it are lost, and the game crashes at startup.
 - **Set `refresh` to the rate saved in the game's settings.** If the game's saved mode, such as 3840x2160 at 120 Hz, isn't in the list, it falls back to a lower resolution on every launch.
 - **`only_aspect`** shortens the list further. GRID's 16 KB pool needs it on displays with many modes.
 - **`log=1`** is useful for the first launch. Turn it off once everything works.
+- **`empty_search_fix`** is on unless you set it to 0. See [GRID: UTF-8 code page crash](#grid-utf-8-code-page-crash).
 
 To uninstall, delete `d3d9.dll`, plus the `.ini` and `.log` files if present.
 
@@ -134,6 +139,20 @@ to this:
 ```
 
 GRID re-detects your hardware on the next launch, and the full list appears in its options. As with DiRT, Steam's "Verify integrity of game files" restores the original file.
+
+### GRID: UTF-8 code page crash
+
+Windows can use UTF-8 as the system code page: Settings > Time & language > Language & region > Administrative language settings > Change system locale > "Beta: Use Unicode UTF-8 for worldwide language support". With it on, GRID closes a few seconds after start and Windows logs a crash in `grid.exe` at fault offset `0x00801796`. The DLL fixes this by itself; `empty_search_fix` is on by default.
+
+**Cause:** while it runs, GRID checks every open window's title and class, and every process name, against a list of names using `StrStrIA` from `shlwapi.dll`. One name in that list is an empty string.
+
+- On the usual code pages, such as 1252 or 932, `StrStrIA(text, "")` returns NULL, so the empty name never matches.
+- Under the UTF-8 code page (65001), `StrStrIA` reports the empty string as found in any text that contains a non-ASCII character. One such window title is "Intel® Graphics Software".
+- GRID then takes the match as a hit and quits. Its shutdown path crashes, which is the fault Windows logs.
+
+**Fix:** the DLL replaces GRID's `StrStrIA` import with a wrapper that returns NULL for an empty search string and passes every other call to the real function. That is the result GRID gets under code pages such as 1252 and 932. The log shows `empty_search_fix: wrapped 1 StrStrIA import(s)` when `log=1`.
+
+Tested on Windows 11 with code page 65001. Without the fix, GRID crashed at `0x00801796` in every run. With the fix, it stayed in the menus. Under code pages 1251 and 1252, GRID runs the same with the fix as without it.
 
 ## Build
 
